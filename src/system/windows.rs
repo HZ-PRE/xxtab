@@ -115,7 +115,7 @@ pub(super) fn install_bypass_route(destination: Ipv4Addr) -> Result<Option<Bypas
     Ok(Some(BypassRoute { row }))
 }
 
-pub(super) fn current_user_sid() -> Result<String> {
+fn current_user_sid() -> Result<String> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     let query = || -> Result<String> {
         // Read our process token directly; PowerShell's WindowsIdentity API is
@@ -165,6 +165,84 @@ pub(super) fn current_user_sid() -> Result<String> {
         }
     };
     query().context("Windows 查询配置文件权限所需的用户身份失败")
+}
+
+pub(super) fn protect_config_directory(path: &Path) -> Result<()> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::{
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+            SetKernelObjectSecurity,
+        },
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, GetVolumeInformationByHandleW,
+            WRITE_DAC,
+        },
+        System::SystemServices::FILE_PERSISTENT_ACLS,
+    };
+
+    let directory = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES | WRITE_DAC)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .context("Windows 打开临时配置目录以设置权限失败")?;
+    let handle = directory.as_raw_handle();
+    let mut flags = 0;
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            handle,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut flags,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error())
+            .context("Windows 查询临时目录的文件系统权限支持失败");
+    }
+    ensure!(
+        flags & FILE_PERSISTENT_ACLS != 0,
+        "临时目录所在卷不支持访问控制，请将 TEMP 设置到本机 NTFS 目录"
+    );
+
+    // Protect the directory from parent ACEs; new configuration files inherit these grants.
+    let sid = current_user_sid()?;
+    let sddl = wide_nul(&format!(
+        "D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+    ));
+    let mut descriptor = std::ptr::null_mut();
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("Windows 创建临时目录权限描述符失败");
+    }
+    let ok = unsafe {
+        SetKernelObjectSecurity(
+            handle,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    };
+    let result = if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    };
+    unsafe { LocalFree(descriptor) };
+    result.context("Windows 设置临时配置目录权限失败")
 }
 
 #[derive(Deserialize, Serialize)]
@@ -391,6 +469,97 @@ pub(super) fn recover(mut lock: &File, wg: &WireGuard) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_directory_and_new_file_have_private_permissions() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Security::{
+            ACCESS_ALLOWED_ACE,
+            Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT},
+            CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorControl,
+            INHERITED_ACE, OBJECT_INHERIT_ACE, SE_DACL_PROTECTED,
+        };
+        use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("测试 配置.conf");
+        protect_config_directory(dir.path()).unwrap();
+        std::fs::write(&file, b"[Interface]\n").unwrap();
+        let mut expected = vec![
+            current_user_sid().unwrap(),
+            "S-1-5-18".into(),
+            "S-1-5-32-544".into(),
+        ];
+        expected.sort();
+        expected.dedup();
+        for (path, directory) in [(dir.path(), true), (file.as_path(), false)] {
+            let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut acl = std::ptr::null_mut();
+            let mut sd = std::ptr::null_mut();
+            let mut actual = Vec::new();
+            unsafe {
+                assert_eq!(
+                    GetNamedSecurityInfoW(
+                        wide.as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        &mut acl,
+                        std::ptr::null_mut(),
+                        &mut sd
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert!(!acl.is_null());
+                let (mut control, mut revision) = (0, 0);
+                assert_ne!(
+                    GetSecurityDescriptorControl(sd, &mut control, &mut revision),
+                    0
+                );
+                assert_eq!(control & SE_DACL_PROTECTED != 0, directory);
+                for i in 0..(*acl).AceCount {
+                    let mut ace = std::ptr::null_mut();
+                    assert_ne!(GetAce(acl, u32::from(i), &mut ace), 0);
+                    let ace = &*ace.cast::<ACCESS_ALLOWED_ACE>();
+                    assert_eq!(ace.Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+                    if directory {
+                        assert_eq!(
+                            u32::from(ace.Header.AceFlags),
+                            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+                        );
+                    } else {
+                        assert_ne!(u32::from(ace.Header.AceFlags) & INHERITED_ACE, 0);
+                    }
+                    assert_eq!(ace.Mask, FILE_ALL_ACCESS);
+                    let mut text = std::ptr::null_mut();
+                    assert_ne!(
+                        ConvertSidToStringSidW(
+                            std::ptr::addr_of!(ace.SidStart).cast_mut().cast(),
+                            &mut text
+                        ),
+                        0
+                    );
+                    let mut len = 0;
+                    while *text.add(len) != 0 {
+                        len += 1;
+                    }
+                    actual.push(String::from_utf16(std::slice::from_raw_parts(text, len)).unwrap());
+                    LocalFree(text.cast());
+                }
+                LocalFree(sd);
+            }
+            actual.sort();
+            actual.dedup();
+            assert_eq!(actual, expected);
+        }
+        assert!(
+            protect_config_directory(&dir.path().join("missing"))
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .is_some()
+        );
+    }
 
     #[test]
     fn native_user_sid_matches_whoami() {

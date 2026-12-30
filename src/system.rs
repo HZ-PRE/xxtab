@@ -192,27 +192,7 @@ impl Managed {
             std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))?;
         }
         #[cfg(windows)]
-        {
-            let sid = windows::current_user_sid()?;
-            ensure!(
-                sid.starts_with("S-1-")
-                    && sid
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || b == b'S' || b == b'-'),
-                "invalid user SID"
-            );
-            run(
-                "icacls.exe",
-                &[
-                    directory.path().to_string_lossy().into(),
-                    "/inheritance:r".into(),
-                    "/grant:r".into(),
-                    format!("*{sid}:(OI)(CI)F"),
-                    "*S-1-5-18:(OI)(CI)F".into(),
-                    "*S-1-5-32-544:(OI)(CI)F".into(),
-                ],
-            )?;
-        }
+        windows::protect_config_directory(directory.path())?;
         let config = directory.path().join(format!("{}.conf", wg.name));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);

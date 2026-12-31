@@ -43,6 +43,7 @@ const EXIT: usize = 108;
 const ABOUT: usize = 109;
 const VIEW: usize = 110;
 const UPDATE: usize = 111;
+const USE_WSTUNNEL: usize = 112;
 const SAVE: usize = 205;
 const CANCEL: usize = 206;
 const IMPORT_WG: usize = 207;
@@ -267,6 +268,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let Some(menu) = menu else { return };
     let mut point = POINT::default();
     GetCursorPos(&mut point);
+    let was_hidden = IsWindowVisible(hwnd) == 0;
     SetForegroundWindow(hwnd);
     // TrackPopupMenu runs a nested message loop. Let timers/cleanup keep running.
     let command = TrackPopupMenu(
@@ -284,6 +286,10 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         }
     });
     if IsWindow(hwnd) != 0 {
+        // Menu activation can show its hidden owner. Tray commands keep it hidden.
+        if was_hidden && IsWindowVisible(hwnd) != 0 {
+            ShowWindow(hwnd, SW_HIDE);
+        }
         PostMessageW(hwnd, WM_NULL, 0, 0);
         if command != 0 {
             PostMessageW(hwnd, WM_COMMAND, command as usize, 0);
@@ -303,6 +309,7 @@ struct Ui {
     hwnd: HWND,
     tray: Tray,
     combo: HWND,
+    use_wstunnel: HWND,
     status: HWND,
     detail: HWND,
     path: HWND,
@@ -325,6 +332,7 @@ struct Ui {
     automatic_update: bool,
     pending_install: Option<xxtab::update::Download>,
     history: VecDeque<String>,
+    history_bytes: usize,
     status_value: Status,
     connected_at: Option<Instant>,
     stopping: bool,
@@ -380,6 +388,14 @@ impl Ui {
             hwnd,
             tray: Tray::new(hwnd),
             combo,
+            use_wstunnel: control(
+                hwnd,
+                "BUTTON",
+                "使用 wstunnel",
+                USE_WSTUNNEL,
+                WS_TABSTOP | BS_CHECKBOX as u32,
+                0,
+            ),
             status,
             detail,
             path,
@@ -402,6 +418,7 @@ impl Ui {
             automatic_update: false,
             pending_install: None,
             history: VecDeque::new(),
+            history_bytes: 0,
             status_value: Status::Idle,
             connected_at: None,
             stopping: false,
@@ -410,6 +427,7 @@ impl Ui {
         };
         for c in [
             ui.combo,
+            ui.use_wstunnel,
             ui.status,
             ui.detail,
             ui.path,
@@ -436,7 +454,8 @@ impl Ui {
     unsafe fn layout(&self) {
         let (w, h) = dimensions(self.hwnd);
         place(self.combo, self.hwnd, 12, 12, w - 148, 250);
-        place(self.status, self.hwnd, 14, 49, w - 150, 23);
+        place(self.status, self.hwnd, 14, 49, w - 295, 23);
+        place(self.use_wstunnel, self.hwnd, w - 273, 46, 135, 25);
         place(self.detail, self.hwnd, 14, 78, w - 150, 23);
         for (c, y) in [
             (self.connect, 12),
@@ -476,6 +495,15 @@ impl Ui {
         self.buttons();
     }
     unsafe fn summary(&self) {
+        let direct = self
+            .selected()
+            .is_some_and(|i| self.store.catalog.profiles[i].direct);
+        SendMessageW(
+            self.use_wstunnel,
+            BM_SETCHECK,
+            if direct { BST_UNCHECKED } else { BST_CHECKED } as usize,
+            0,
+        );
         if let Some(index) = self.selected()
             && let Ok(path) = self.store.path(index)
         {
@@ -492,7 +520,12 @@ impl Ui {
                         })
                     })
                     .unwrap_or_default();
-                set_text(self.detail, &format!("{address}    ·    {}", cfg.server));
+                let destination = if direct {
+                    "WireGuard UDP 直连"
+                } else {
+                    &cfg.server
+                };
+                set_text(self.detail, &format!("{address}    ·    {destination}"));
             }
         }
     }
@@ -504,6 +537,10 @@ impl Ui {
             EnableWindow(c, (!busy) as i32);
         }
         EnableWindow(self.edit, (!busy && selected) as i32);
+        EnableWindow(
+            self.use_wstunnel,
+            (selected && !self.stopping && !self.closing) as i32,
+        );
         EnableWindow(self.view, selected as i32);
         EnableWindow(self.connect, self.connection_action_enabled(CONNECT) as i32);
         EnableWindow(
@@ -586,29 +623,27 @@ impl Ui {
         // Bounded visible history; no file logging of configuration contents/private keys.
         let mut local: windows_sys::Win32::Foundation::SYSTEMTIME = std::mem::zeroed();
         windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut local);
-        let clean: String = line
-            .chars()
-            .filter(|c| *c != '\r' && *c != '\n')
-            .take(1024)
-            .collect();
-        self.history.push_back(format!(
-            "[{:02}:{:02}:{:02}] {clean}",
+        let mut entry = format!(
+            "[{:02}:{:02}:{:02}] ",
             local.wHour, local.wMinute, local.wSecond
-        ));
-        while self.history.len() > 256
-            || self.history.iter().map(String::len).sum::<usize>() > 48 * 1024
-        {
-            self.history.pop_front();
+        );
+        entry.extend(line.chars().filter(|c| *c != '\r' && *c != '\n').take(1024));
+        self.history_bytes += entry.len();
+        self.history.push_back(entry);
+        while self.history.len() > 256 || self.history_bytes > 48 * 1024 {
+            self.history_bytes -= self.history.pop_front().unwrap().len();
         }
     }
     unsafe fn paint_log(&self) {
-        let value = self
-            .history
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join("\r\n");
-        set_text(self.log, &value);
+        let mut value = Vec::with_capacity(self.history_bytes + self.history.len() * 2 + 1);
+        for line in &self.history {
+            if !value.is_empty() {
+                value.extend([13, 10]);
+            }
+            value.extend(line.encode_utf16());
+        }
+        value.push(0);
+        SetWindowTextW(self.log, value.as_ptr());
         SendMessageW(self.log, EM_SETSEL, usize::MAX, -1);
         SendMessageW(self.log, EM_SCROLLCARET, 0, 0);
     }
@@ -618,6 +653,7 @@ impl Ui {
         }
         let index = self.selected().context("请先导入或新建配置")?;
         let path = self.store.path(index)?;
+        let direct = self.store.catalog.profiles[index].direct;
         self.store.catalog.selected = index;
         self.store.persist()?;
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -625,7 +661,11 @@ impl Ui {
         self.connected_at = None;
         self.stopping = false;
         self.status_value = Status::Connecting;
-        self.append("开始连接：正在检查配置并建立隧道…");
+        self.append(if direct {
+            "开始连接：正在启动 WireGuard UDP 直连…"
+        } else {
+            "开始连接：正在检查配置并建立隧道…"
+        });
         let thread = std::thread::Builder::new()
             .name("xxtab-tunnel".into())
             .stack_size(1024 * 1024)
@@ -633,10 +673,14 @@ impl Ui {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()?;
-                runtime.block_on(xxtab::app::run(&path, "run", async {
-                    let _ = receive.await;
-                    Ok(())
-                }))
+                runtime.block_on(xxtab::app::run(
+                    &path,
+                    if direct { "direct" } else { "run" },
+                    async {
+                        let _ = receive.await;
+                        Ok(())
+                    },
+                ))
             })?;
         self.worker = Some(Worker {
             cancel: Some(send),
@@ -735,6 +779,12 @@ impl Ui {
                 return;
             }
         }
+        let direct = self
+            .store
+            .catalog
+            .profiles
+            .get(self.store.catalog.selected)
+            .is_some_and(|p| p.direct);
         let state = if self.stopping {
             "● 正在断开…".into()
         } else {
@@ -748,8 +798,13 @@ impl Ui {
                         .connected_at
                         .map(|t| t.elapsed().as_secs())
                         .unwrap_or(0);
+                    let label = if direct {
+                        "直连接口已启动"
+                    } else {
+                        "隧道已连接"
+                    };
                     format!(
-                        "● 隧道已连接    {:02}:{:02}:{:02}",
+                        "● {label}    {:02}:{:02}:{:02}",
                         t / 3600,
                         (t / 60) % 60,
                         t % 60
@@ -766,6 +821,7 @@ impl Ui {
             match self.status_value {
                 Status::Idle => "xxtab · 未连接",
                 Status::Connecting => "xxtab · 正在连接",
+                Status::Connected if direct => "xxtab · WireGuard 直连接口已启动",
                 Status::Connected => "xxtab · 隧道已连接",
                 Status::Reconnecting => "xxtab · 正在重连",
                 Status::Failed => "xxtab · 连接失败，点击查看日志",
@@ -899,6 +955,28 @@ impl Ui {
             return Ok(());
         }
         match id {
+            USE_WSTUNNEL if !self.stopping && !self.closing => {
+                let index = self.selected().context("请选择配置")?;
+                let direct = !self.store.catalog.profiles[index].direct;
+                let path = self.store.path(index)?;
+                let cfg = xxtab::config::Config::load(&path)?;
+                let wg = cfg.wireguard.context("缺少 [wireguard] 配置段")?;
+                let text = xxtab::profiles::read_text(&wg.config)?;
+                if direct {
+                    xxtab::wgconfig::prepare_direct(&text, wg.mtu)?;
+                } else {
+                    xxtab::wgconfig::prepare(&text, cfg.listen, wg.mtu)?;
+                }
+                self.store.catalog.profiles[index].direct = direct;
+                if let Err(err) = self.store.persist() {
+                    self.store.catalog.profiles[index].direct = !direct;
+                    return Err(err);
+                }
+                self.summary();
+                if self.worker.is_some() {
+                    self.stop(true);
+                }
+            }
             UPDATE => self.start_update(None, false)?,
             CONNECT => self.start()?,
             DISCONNECT => self.stop(false),
@@ -938,6 +1016,7 @@ impl Ui {
             }
             CLEAR => {
                 self.history.clear();
+                self.history_bytes = 0;
                 self.paint_log();
             }
             EXIT => {
@@ -1420,6 +1499,7 @@ unsafe fn create_main(store: Store, feed: Arc<Mutex<Feed>>) -> Result<HWND> {
         ),
         ("XxtabEditor", editor_proc),
     ] {
+        let class_name = wide(name);
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(proc),
@@ -1427,16 +1507,15 @@ unsafe fn create_main(store: Store, feed: Arc<Mutex<Feed>>) -> Result<HWND> {
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hIcon: icon,
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
-            lpszClassName: null(),
+            lpszClassName: class_name.as_ptr(),
             ..std::mem::zeroed()
         };
-        // Keep class name allocation alive through registration.
-        let class_name = wide(name);
-        let class = WNDCLASSW {
-            lpszClassName: class_name.as_ptr(),
-            ..class
-        };
-        anyhow::ensure!(RegisterClassW(&class) != 0, "无法注册窗口类");
+        if RegisterClassW(&class) == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
+                return Err(err).context("无法注册窗口类");
+            }
+        }
     }
     let menu = CreateMenu();
     let file = CreatePopupMenu();
@@ -1768,7 +1847,7 @@ mod tests {
                     "server='ws://127.0.0.1:{port}'\nlisten='127.0.0.1:{udp}'\n[wireguard]\nconfig='wg.conf'\nname='xxtaguitest'"
                 ),
                 wireguard: format!(
-                    "[Interface]\nPrivateKey={key}\nAddress=10.254.251.1/32\n[Peer]\nPublicKey={key}\nAllowedIPs=10.254.251.2/32\n"
+                    "[Interface]\nPrivateKey={key}\nAddress=10.254.251.1/32\n[Peer]\nPublicKey={key}\nAllowedIPs=10.254.251.2/32\nEndpoint=192.0.2.1:51820\n"
                 ),
             };
             store.save(None, &draft).unwrap();
@@ -1884,6 +1963,28 @@ mod tests {
             });
             assert_eq!(IsWindowVisible(hwnd), 0);
             assert_tray_menu([false, true, true, true]);
+            for direct in [true, false] {
+                let toggle = GetDlgItem(hwnd, USE_WSTUNNEL as i32);
+                SendMessageW(toggle, BM_CLICK, 0, 0);
+                pump_until(|| {
+                    UI.with(|slot| {
+                        let slot = slot.borrow();
+                        let ui = slot.as_ref().unwrap();
+                        !ui.stopping
+                            && !ui.restart
+                            && ui.status_value == Status::Connected
+                            && text(ui.status).contains(if direct {
+                                "直连接口已启动"
+                            } else {
+                                "隧道已连接"
+                            })
+                    })
+                });
+                assert_eq!(
+                    SendMessageW(toggle, BM_GETCHECK, 0, 0) == BST_UNCHECKED as isize,
+                    direct
+                );
+            }
             SendMessageW(hwnd, WM_COMMAND, DISCONNECT, 0);
             pump_until(|| UI.with(|slot| slot.borrow().as_ref().unwrap().worker.is_none()));
             assert_tray_menu([true, false, false, true]);

@@ -108,11 +108,14 @@ impl PacketQueue {
             .unwrap_or_else(|| Vec::with_capacity(MAX_PACKET));
         data.clear();
         data.extend_from_slice(bytes);
+        let wake = pending.is_empty();
         pending.push_back(Packet {
             data,
             received: Instant::now(),
         });
-        self.ready.notify_one();
+        if wake {
+            self.ready.notify_one();
+        }
         !dropped
     }
 
@@ -146,8 +149,7 @@ impl PacketQueue {
         }
     }
 
-    fn recycle(&self, mut packet: Packet) {
-        packet.data.clear();
+    fn recycle(&self, packet: Packet) {
         self.free.borrow_mut().push(packet.data);
     }
 
@@ -176,6 +178,7 @@ async fn write_batch<W: AsyncWrite + Unpin>(
     let started = Instant::now();
     let mut next = Some(first);
     let mut bytes = 0;
+    let mut max_age = Duration::ZERO;
     for index in 0..packets.write_batch_limit() {
         if index != 0 {
             next = packets.pop();
@@ -184,9 +187,7 @@ async fn write_batch<W: AsyncWrite + Unpin>(
             break;
         };
         let age = packet.received.elapsed();
-        stats
-            .queue_wait_us
-            .fetch_max(age.as_micros() as u64, Relaxed);
+        max_age = max_age.max(age);
         if age > MAX_QUEUE_AGE {
             stats.dropped.fetch_add(1, Relaxed);
             stats.queue_expired.fetch_add(1, Relaxed);
@@ -200,6 +201,9 @@ async fn write_batch<W: AsyncWrite + Unpin>(
             result?;
         }
     }
+    stats
+        .queue_wait_us
+        .fetch_max(max_age.as_micros() as u64, Relaxed);
     writer.flush().await?;
     stats
         .write_wait_us
@@ -430,9 +434,9 @@ pub async fn run(
     address: SocketAddr,
     tls: Connector,
     first: Ws,
-    udp: Arc<UdpSocket>,
+    udp: UdpSocket,
     source: Option<SocketAddr>,
-    stats: Arc<Stats>,
+    stats: &Stats,
 ) -> Result<()> {
     let packets = PacketQueue::new(cfg.transport.latency_mode == LatencyMode::Interactive);
     crate::log!(
@@ -493,7 +497,7 @@ pub async fn run(
         let mut backoff = 1u64;
         loop {
             let started = Instant::now();
-            let result = session(ws, &udp, &peer, &packets, &stats).await;
+            let result = session(ws, &udp, &peer, &packets, stats).await;
             online.set(false);
             *stats.ws_probe.lock().unwrap() = None;
             crate::logging::state(crate::logging::Status::Reconnecting);
@@ -504,7 +508,7 @@ pub async fn run(
                 "tunnel disconnected: {}; reconnecting",
                 result.err().map(|e| e.to_string()).unwrap_or_default()
             );
-            packets.discard(&stats);
+            packets.discard(stats);
             loop {
                 // Small jitter prevents clients reconnecting in lockstep after an outage.
                 let jitter = std::time::SystemTime::now()

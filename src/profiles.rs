@@ -16,6 +16,8 @@ const MAX_FILE: u64 = 128 * 1024;
 pub struct Profile {
     pub name: String,
     pub id: String,
+    #[serde(default)]
+    pub direct: bool,
 }
 #[derive(Default, Serialize, Deserialize)]
 pub struct Catalog {
@@ -99,8 +101,11 @@ impl Store {
         let tunnel = normalize(&draft.tunnel, None)?;
         let cfg = Config::parse(&tunnel, &self.root.join("xxtab.toml"))?;
         let wg = cfg.wireguard.as_ref().context("缺少 [wireguard] 配置段")?;
-        wgconfig::prepare(&draft.wireguard, cfg.listen, wg.mtu)
-            .context("WireGuard 配置未通过检查")?;
+        if let Err(relay_error) = wgconfig::prepare(&draft.wireguard, cfg.listen, wg.mtu) {
+            wgconfig::prepare_direct(&draft.wireguard, wg.mtu)
+                .map_err(|_| relay_error)
+                .context("WireGuard 配置未通过检查")?;
+        }
         let index = index.unwrap_or(self.catalog.profiles.len());
         ensure!(
             index <= self.catalog.profiles.len() && index < 100,
@@ -126,6 +131,7 @@ impl Store {
         let profile = Profile {
             name: draft.name.trim().into(),
             id,
+            direct: old.as_ref().is_some_and(|profile| profile.direct),
         };
         if index == self.catalog.profiles.len() {
             self.catalog.profiles.push(profile);
@@ -220,6 +226,8 @@ mod tests {
         let mut draft = import(&dir.path().join("source.toml")).unwrap();
         let mut store = Store::open(dir.path().join("profiles")).unwrap();
         let index = store.save(None, &draft).unwrap();
+        assert!(!store.catalog.profiles[index].direct);
+        store.catalog.profiles[index].direct = true;
         let first = store.path(index).unwrap();
         draft.name = "新版".into();
         store.save(Some(index), &draft).unwrap();
@@ -232,10 +240,9 @@ mod tests {
         let cfg = Config::load(&store.path(index).unwrap()).unwrap();
         assert!(cfg.ca_file.unwrap().is_absolute());
         assert_eq!(read_text(&cfg.wireguard.unwrap().config).unwrap(), wg());
-        assert_eq!(
-            Store::open(store.root).unwrap().catalog.profiles[0].name,
-            "新版"
-        );
+        let restored = Store::open(store.root).unwrap();
+        assert_eq!(restored.catalog.profiles[0].name, "新版");
+        assert!(restored.catalog.profiles[0].direct);
     }
     #[test]
     fn invalid_draft_cannot_replace_saved_profile() {

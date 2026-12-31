@@ -8,5 +8,6 @@ ListenPort = 51822
 [Peer]
 PublicKey = REPLACE_WITH_SERVER_PUBLIC_KEY
 AllowedIPs = 0.0.0.0/0, ::/0
-# Original Endpoint is ignored; xxtab inserts its loopback listener.
+# For Windows direct mode, enter the WireGuard server's UDP host:port here.
+# With wstunnel enabled, xxtab substitutes its local listener at runtime.
 Endpoint = 127.0.0.1:51820

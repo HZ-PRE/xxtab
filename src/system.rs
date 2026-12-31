@@ -219,10 +219,12 @@ impl Managed {
             started: false,
         })
     }
-    pub fn start(&mut self, server: Ipv4Addr) -> Result<()> {
+    pub fn start(&mut self, relay_server: Option<Ipv4Addr>) -> Result<()> {
         #[cfg(windows)]
         windows::record(&self._lock, &self.config, &self.executable)?;
-        self.route = Route::install(server).context("cannot install server bypass route")?;
+        if let Some(server) = relay_server {
+            self.route = Route::install(server).context("cannot install server bypass route")?;
+        }
         self.started = true; // partial startup must also be rolled back
         #[cfg(windows)]
         {
@@ -365,7 +367,7 @@ mod tests {
         };
         if std::env::var_os("XXTAB_RECOVERY_TEST_CHILD").is_some() {
             let mut managed = Managed::prepare(&wg, &prepared).unwrap();
-            managed.start(Ipv4Addr::LOCALHOST).unwrap();
+            managed.start(Some(Ipv4Addr::LOCALHOST)).unwrap();
             // Model forced termination: no destructors, OS releases the lock.
             std::process::exit(0);
         }
@@ -411,7 +413,7 @@ mod tests {
         let mut recovered = Managed::prepare(&wg, &prepared).unwrap();
         assert!(!windows::service_exists(&wg.name).unwrap());
         assert!(!old_config.exists());
-        recovered.start(Ipv4Addr::LOCALHOST).unwrap();
+        recovered.start(Some(Ipv4Addr::LOCALHOST)).unwrap();
         recovered.stop().unwrap();
         drop(recovered);
         assert!(!windows::service_exists(&wg.name).unwrap());
@@ -440,7 +442,7 @@ mod tests {
             Managed::prepare(&wg, &prepared).is_err(),
             "second owner accepted"
         );
-        managed.start(Ipv4Addr::LOCALHOST).unwrap();
+        managed.start(Some(Ipv4Addr::LOCALHOST)).unwrap();
         managed.stop().unwrap();
         managed.stop().unwrap();
         drop(managed);
